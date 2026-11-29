@@ -189,10 +189,31 @@ two implementations so you can verify your own card before trusting it.
 
 ## Results
 
-`models/snake-12.dqn` is the shipped checkpoint (trained with the command in
-Quick start, CPU only). Numbers from the accompanying run:
+`models/snake-12.dqn` is the shipped checkpoint: a 12x12 board, trained on CPU
+for 600,173 environment steps over 12,812 episodes (2 actors, `shaped` reward,
+double DQN, Adam lr 1e-3, gamma 0.95, epsilon 1.0 -> 0.05 over 400k steps,
+replay buffer 100k).
 
-<!-- RESULTS -->
+Greedy evaluation (no exploration, 20 headless episodes):
+
+| metric | value |
+| --- | --- |
+| mean score | 21.35 |
+| median score | 21 |
+| best episode | 35 |
+| training best score | 39 |
+
+Reproduce the run:
+
+```bash
+./snake-ai train --workers 2 --width 12 --height 12 --steps 600000 \
+  --min-replay 3000 --eps-decay 400000 \
+  --save models/snake-12.dqn --save-replay 0 --log runs/train-12x12.csv
+```
+
+The policy mostly dies from self-collision; it can hold its own in open space
+but still cuts itself off on tighter loops. Longer training, a larger hidden
+layer, or the `survival` profile will close that gap.
 
 ## Tests
 
