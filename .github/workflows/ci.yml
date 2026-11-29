@@ -62,6 +62,6 @@ jobs:
       - run: apt-get update && apt-get install -y --no-install-recommends gcc make
       - uses: actions/checkout@v4
       - name: Build with CUDA=1
-        run: sh scripts/build_cuda.sh
+        run: bash scripts/build_cuda.sh
       - name: Binary exists
         run: ./snake-ai help && ./snake-ai selftest

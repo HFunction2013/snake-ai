@@ -311,17 +311,17 @@ static void cuda_train_batch(void *impl, const float *states, const int *actions
     /* Output layer. */
     k_backward_weight<<<(out * hidden + block - 1) / block, block>>>(n->d_dq, n->d_h2, batch, out,
                                                                     hidden, dw3);
-    k_backward_bias<<<1, 64>>>(n->d_dq, batch, out, db3);
+    k_backward_bias<<<(out + 63) / 64, 64>>>(n->d_dq, batch, out, db3);
     /* Hidden layer 2. */
     k_backward_input<<<gridh, block>>>(n->d_dq, w3, n->d_h2, batch, out, hidden, n->d_dh2);
     k_backward_weight<<<(hidden * hidden + block - 1) / block, block>>>(n->d_dh2, n->d_h1, batch,
                                                                       hidden, hidden, dw2);
-    k_backward_bias<<<1, 64>>>(n->d_dh2, batch, hidden, db2);
+    k_backward_bias<<<(hidden + 63) / 64, 64>>>(n->d_dh2, batch, hidden, db2);
     /* Hidden layer 1. */
     k_backward_input<<<gridh, block>>>(n->d_dh2, w2, n->d_h1, batch, hidden, hidden, n->d_dh1);
     k_backward_weight<<<(hidden * in + block - 1) / block, block>>>(n->d_dh1, n->d_x, batch, hidden,
                                                                    in, dw1);
-    k_backward_bias<<<1, 64>>>(n->d_dh1, batch, hidden, db1);
+    k_backward_bias<<<(hidden + 63) / 64, 64>>>(n->d_dh1, batch, hidden, db1);
 
     n->adam_t++;
     const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;

@@ -322,6 +322,14 @@ static int save_now(Shared *sh, const char *path, int include_replay, int quiet)
         fprintf(stderr, "checkpoint save failed: %s\n", err);
         return -1;
     }
+    if (sh->cfg.keep_checkpoints) {
+        char snap[512];
+        snprintf(snap, sizeof(snap), "%s.step%lld.dqn", path, snapshot.env_steps);
+        if (ckpt_save(snap, &sh->cfg, sh->dqn, sh->replay, &snapshot, include_replay, err,
+                      sizeof(err)) != 0) {
+            fprintf(stderr, "snapshot save failed: %s\n", err);
+        }
+    }
     if (!quiet) fprintf(stderr, "[ckpt] saved %s (step %lld)\n", path, snapshot.env_steps);
     return 0;
 }

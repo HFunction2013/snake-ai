@@ -12,7 +12,7 @@ available; a CUDA backend for the same network is optional.
 
 ## Features
 
-- DQN with a 14-16-...-4 MLP, double DQN targets, Huber-clipped TD error and Adam.
+- DQN with a 14-128-128-4 MLP, double DQN targets, Huber-clipped TD error and Adam.
 - Terminal renderer (single buffered write per frame, no flicker) with colours and a score sparkline.
 - Parallel training: N environment actors share one replay buffer; the learner is paced by back-pressure so actors never run more than `--max-lag` steps ahead of the weights they are feeding.
 - Crash-safe checkpoints: written to a temp file and atomically renamed. Checkpoints carry weights, target weights, Adam moments, the replay buffer (optional), epsilon, step/episode counters and the full run configuration.
@@ -81,12 +81,15 @@ Equivalent by hand:
 | `--eps-start/--eps-end/--eps-decay` | linear epsilon schedule, 1.0 -> 0.05 over 200k steps |
 | `--target-sync N` | gradient steps between target-network copies (default 500) |
 | `--max-lag N` | actor back-pressure window in env steps (0 disables) |
+| `--train-every N [--train-every-den M]` | gradient steps per env step (default 1/1) |
 | `--double-dqn 0\|1`, `--huber F` | target construction and TD clipping |
-| `--reward-profile ...` | `sparse`, `shaped` (default), `survival`, `custom` |
+| `--reward-profile ...` | `sparse`, `shaped` (default), `survival`, `custom` (keep explicit overrides) |
 | `--device cpu\|cuda` | compute backend |
-| `--visual` | render during training (forces 1 worker) |
-| `--save PATH`, `--save-every N`, `--save-replay 0\|1` | checkpoint behaviour |
-| `--resume PATH` | continue a run |
+| `--visual` / `--headless` | render during training; `--visual` forces 1 worker |
+| `--fps N` | playback/training render frame rate (default 30) |
+| `--seed N` | RNG seed for data collection, sampling and init (default 42) |
+| `--save PATH`, `--save-every N`, `--save-replay 0\|1`, `--keep-checkpoints` | checkpoint behaviour; the flag keeps a numbered `<path>.step<N>.dqn` snapshot alongside the latest |
+| `--resume PATH` (alias `--model`) | continue a run |
 | `--log PATH` | per-episode CSV |
 | `--quiet` | no banner and no live HUD (for CI/log files) |
 

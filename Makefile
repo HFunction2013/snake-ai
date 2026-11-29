@@ -21,9 +21,9 @@ test:
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -Isrc $(TEST_SRCS) tests/test_main.c -o $(TEST_BIN) $(LIBS)
 	./$(TEST_BIN)
 
-# GPU build needs nvcc and Unix shell tooling; see the script for details.
+# GPU build needs nvcc and bash; see the script for details.
 cuda:
-	sh scripts/build_cuda.sh
+	bash scripts/build_cuda.sh
 
 clean:
 	-rm -f $(BIN) $(TEST_BIN)
