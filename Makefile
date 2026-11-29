@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS ?= -O3 -std=c11 -Wall -Wextra -D__USE_MINGW_ANSI_STDIO=1
+CFLAGS ?= -O3 -std=c11 -Wall -Wextra -D__USE_MINGW_ANSI_STDIO=1 -D_POSIX_C_SOURCE=200809L
 EXTRA_CFLAGS ?=
 LIBS ?= -lm
 

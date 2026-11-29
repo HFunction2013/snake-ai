@@ -111,6 +111,7 @@ static void worker_wait_for_learner(Shared *sh) {
 static void worker_flush(Shared *sh, Worker *w, long long steps, const EpRec *rec) {    stats_lock(sh);
     sh->st.env_steps += steps;
     w->epsilon = config_epsilon(&sh->cfg, sh->st.env_steps);
+    sh->st.epsilon = w->epsilon;
     if (rec) {
         sh->st.episodes++;
         if (rec->score > sh->st.best_score) sh->st.best_score = rec->score;
@@ -406,6 +407,10 @@ int train_run(Config *cfg_in) {
             fprintf(stderr, "cannot resume: %s (use --hidden/--width/--height that match)\n", err);
             return -1;
         }
+        /* Adopt the stored board size unless the caller overrode it on the CLI. */
+        if (!cfg.cli_width_set) cfg.env.width = stored.env.width;
+        if (!cfg.cli_height_set) cfg.env.height = stored.env.height;
+        sh.cfg = cfg;
         if (stored.hidden != cfg.hidden)
             fprintf(stderr, "warning: checkpoint hidden=%d but --hidden=%d\n", stored.hidden,
                     cfg.hidden);
