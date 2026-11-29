@@ -20,7 +20,7 @@ void config_defaults(Config *cfg) {
     cfg->eps_end = 0.05f;
     cfg->eps_decay_steps = 200000;
     cfg->target_sync = 500;
-    cfg->max_lag = 2000;
+    cfg->max_lag = 512;
     cfg->train_every = 1;
     cfg->train_every_den = 1;
     cfg->double_dqn = 1;

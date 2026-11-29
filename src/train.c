@@ -36,7 +36,8 @@ struct Shared {
     long long episode_limit; /* 0 = unlimited */
     long long max_lag;       /* worker steps allowed ahead of learning, 0 = unlimited */
     long long trained_steps; /* steps the learner has caught up with (approx) */
-    int learning_started;    /* back-pressure is meaningless before the first update */
+    volatile int learning_started; /* back-pressure is meaningless before the first update */
+    long long warmup_cap;    /* during warmup actors may only fill the buffer to here */
 
     Stats st; /* guarded by stats_mu */
     float recent[RECENT];
@@ -79,13 +80,29 @@ static float compute_avg10(const float *recent, int count, int pos) {
 }
 
 /* Worker side: flush accrued steps, refresh epsilon, append the episode record. */
+static long long current_env_steps(Shared *sh) {
+    stats_lock(sh);
+    long long v = sh->st.env_steps;
+    stats_unlock(sh);
+    return v;
+}
+
 static void worker_wait_for_learner(Shared *sh) {
     if (sh->max_lag <= 0) return;
     /* Before the first gradient step the learner is deliberately idle waiting for
-     * min-replay; throttling here would deadlock the run. */
-    if (!sh->learning_started) return;
+     * min-replay; throttling on the learning clock would deadlock the run. Actors
+     * may instead run until the buffer is full enough to start learning, then stop,
+     * so the learner never inherits a huge backlog of stale steps. */
+    if (!sh->learning_started) {
+        while (!sh->stop && !port_interrupted && !sh->learning_started &&
+               current_env_steps(sh) >= sh->warmup_cap) {
+            port_sleep_ms(2);
+        }
+        if (port_interrupted) sh->stop = 1;
+        if (!sh->learning_started) return;
+    }
     while (!sh->stop && !port_interrupted &&
-           sh->st.env_steps - sh->trained_steps > sh->max_lag) {
+           current_env_steps(sh) - sh->trained_steps > sh->max_lag) {
         port_sleep_ms(2);
     }
     if (port_interrupted) sh->stop = 1;
@@ -411,6 +428,8 @@ int train_run(Config *cfg_in) {
     sh.max_lag = (cfg.train_every > 0 && cfg.train_every_den > 0 && cfg.max_lag > 0)
                      ? (long long)cfg.max_lag
                      : 0;
+    sh.warmup_cap = sh.st.env_steps + sh.max_lag + cfg.min_replay
+                    + (long long)cfg.batch_size * 4;
 
     if (cfg.log_path[0]) {
         port_mkdir_parent(cfg.log_path);
