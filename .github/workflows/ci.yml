@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and unit tests
+        run: make && make test
+      - name: Short training run
+        run: |
+          mkdir -p models
+          ./snake-ai train --workers 2 --width 8 --height 8 --steps 8000 \
+            --min-replay 500 --batch 16 --save models/smoke.dqn --save-every 0 \
+            --save-replay 0 --quiet
+          ./snake-ai info --model models/smoke.dqn
+      - name: Resume from the checkpoint
+        run: |
+          ./snake-ai train --resume models/smoke.dqn --steps 12000 --workers 2 \
+            --save models/smoke2.dqn --save-every 0 --save-replay 0 --quiet
+          ./snake-ai info --model models/smoke2.dqn
+      - name: Play one headless episode
+        run: ./snake-ai play --model models/smoke2.dqn --episodes 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-model-linux
+          path: models/smoke2.dqn
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc make
+      - name: Build and unit tests
+        run: make && make test
+      - name: Short training run
+        run: |
+          mkdir -p models
+          ./snake-ai.exe train --workers 2 --width 8 --height 8 --steps 4000 \
+            --min-replay 300 --batch 16 --save models/smoke.dqn --save-every 0 \
+            --save-replay 0 --quiet
+          ./snake-ai.exe info --model models/smoke.dqn
+
+  cuda-compile:
+    # Compile-only check: GitHub-hosted runners have no GPU, so this job verifies
+    # that the CUDA backend builds and links against cudart.
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends gcc make
+      - uses: actions/checkout@v4
+      - name: Build with CUDA=1
+        run: sh scripts/build_cuda.sh
+      - name: Binary exists
+        run: ./snake-ai help && ./snake-ai selftest

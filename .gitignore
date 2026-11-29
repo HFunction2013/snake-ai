@@ -1,0 +1,8 @@
+build/
+*.exe
+*.o
+*.dqn.tmp
+runs/
+test_runner
+snake-ai
+tmp_test_ckpt.dqn
