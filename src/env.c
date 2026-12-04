@@ -9,9 +9,9 @@ void env_cfg_default(EnvCfg *cfg, int width, int height) {
     cfg->height = height;
     cfg->max_episode_steps = 0;
     cfg->reward_food = 10.0f;
-    cfg->reward_death = -10.0f;
-    cfg->reward_step = -0.01f;
-    cfg->reward_closer = 0.2f;
+    cfg->reward_death = -15.0f;
+    cfg->reward_step = -0.002f;
+    cfg->reward_closer = 0.05f;
     cfg->reward_win = 20.0f;
 }
 
@@ -185,8 +185,90 @@ void env_step(Env *env, int action, float *reward, int *done) {
     if (*done) env->end_reason = END_TIMEOUT;
 }
 
+static int cell_blocked(const Env *env, int x, int y) {
+    if (x < 0 || y < 0 || x >= env->cfg.width || y >= env->cfg.height) return 1;
+    /* The tail cell vacates this tick unless we eat, so it is not an obstacle. */
+    int limit = env->len - 1;
+    for (int i = 0; i < limit; i++) {
+        if (env->cells[i].x == x && env->cells[i].y == y) return 1;
+    }
+    return 0;
+}
+
+/* Build the occupancy mask for reachability checks; the tail cell vacates this
+ * tick unless the snake eats, so it counts as free. */
+static void build_blocked(const Env *env, unsigned char *blocked) {
+    int area = env->area > 4096 ? 4096 : env->area;
+    memcpy(blocked, env->occupied, (size_t)area);
+    if (env->len > 0) {
+        blocked[idx(env, env->cells[env->len - 1].x, env->cells[env->len - 1].y)] = 0;
+    }
+}
+
+/* BFS over free cells from an arbitrary starting cell; returns reachable count. */
+static int bfs_count(const Env *env, const unsigned char *blocked, int sx, int sy) {
+    if (env->area > 4096) return env->area;
+    if (sx < 0 || sy < 0 || sx >= env->cfg.width || sy >= env->cfg.height) return 0;
+    int start = idx(env, sx, sy);
+    if (blocked[start]) return 0;
+    unsigned char visited[4096];
+    int queue[4096];
+    memset(visited, 0, (size_t)env->area);
+    int qh = 0, qt = 0, count = 0;
+    visited[start] = 1;
+    queue[qt++] = start;
+    while (qh < qt) {
+        int cur = queue[qh++];
+        count++;
+        int cx = cur % env->cfg.width;
+        int cy = cur / env->cfg.width;
+        int nx[4] = {cx - 1, cx + 1, cx, cx};
+        int ny[4] = {cy, cy, cy - 1, cy + 1};
+        for (int k = 0; k < 4; k++) {
+            int x = nx[k], y = ny[k];
+            if (x < 0 || y < 0 || x >= env->cfg.width || y >= env->cfg.height) continue;
+            int ni = idx(env, x, y);
+            if (blocked[ni] || visited[ni]) continue;
+            visited[ni] = 1;
+            queue[qt++] = ni;
+        }
+    }
+    return count;
+}
+
+static int open_neighbors(const Env *env, const unsigned char *blocked, int x, int y) {
+    int nx[4] = {x - 1, x + 1, x, x};
+    int ny[4] = {y, y, y - 1, y + 1};
+    int count = 0;
+    for (int k = 0; k < 4; k++) {
+        int ax = nx[k], ay = ny[k];
+        if (ax < 0 || ay < 0 || ax >= env->cfg.width || ay >= env->cfg.height) continue;
+        if (!blocked[idx(env, ax, ay)]) count++;
+    }
+    return count;
+}
+
+/* Distance to the nearest wall or body segment along an absolute ray. */
+static int ray_distance(const Env *env, int dir) {
+    int dx, dy;
+    step_dir(dir, &dx, &dy);
+    int x = env->cells[0].x + dx;
+    int y = env->cells[0].y + dy;
+    int dist = 0;
+    while (x >= 0 && y >= 0 && x < env->cfg.width && y < env->cfg.height) {
+        dist++;
+        if (cell_blocked(env, x, y)) return dist;
+        x += dx;
+        y += dy;
+    }
+    return dist + 1; /* wall itself */
+}
+
 void env_observe(const Env *env, float *state) {
     memset(state, 0.0f, sizeof(float) * STATE_DIM);
+
+    unsigned char blocked[4096];
+    build_blocked(env, blocked);
 
     /* Relative directions: straight, right, left. */
     int rel[3] = {env->dir, (env->dir + 1) % 4, (env->dir + 3) % 4};
@@ -195,20 +277,18 @@ void env_observe(const Env *env, float *state) {
         step_dir(rel[k], &dx, &dy);
         int hx = env->cells[0].x + dx;
         int hy = env->cells[0].y + dy;
-        int danger = 0;
-        if (hx < 0 || hy < 0 || hx >= env->cfg.width || hy >= env->cfg.height) {
-            danger = 1;
+        state[k] = cell_blocked(env, hx, hy) ? 1.0f : 0.0f;
+        /* Two steps ahead: only meaningful when the first cell is open. */
+        int x2 = hx + dx, y2 = hy + dy;
+        state[18 + k] = (!state[k] && cell_blocked(env, x2, y2)) ? 1.0f : 0.0f;
+        /* Escape-route features after taking this candidate move. */
+        if (state[k]) {
+            state[22 + k] = 0.0f;
+            state[25 + k] = 0.0f;
         } else {
-            /* The tail moves away on the next tick unless we eat this step. */
-            int limit = env->len - 1;
-            for (int i = 0; i < limit; i++) {
-                if (env->cells[i].x == hx && env->cells[i].y == hy) {
-                    danger = 1;
-                    break;
-                }
-            }
+            state[22 + k] = (float)open_neighbors(env, blocked, hx, hy) / 4.0f;
+            state[25 + k] = (float)bfs_count(env, blocked, hx, hy) / (float)env->area;
         }
-        state[k] = danger ? 1.0f : 0.0f;
     }
 
     state[3 + env->dir] = 1.0f;
@@ -229,4 +309,21 @@ void env_observe(const Env *env, float *state) {
     float starve = (float)env->steps_since_food / (float)env->area;
     if (starve > 1.0f) starve = 1.0f;
     state[13] = starve;
+
+    /* Wall proximity, normalized so 1 means pressed against the edge. */
+    int hx = env->cells[0].x, hy = env->cells[0].y;
+    float wden = (float)(env->cfg.width - 1);
+    float hden = (float)(env->cfg.height - 1);
+    state[14] = wden > 0.0f ? (float)hx / wden : 0.0f;
+    state[15] = wden > 0.0f ? (float)(env->cfg.width - 1 - hx) / wden : 0.0f;
+    state[16] = hden > 0.0f ? (float)hy / hden : 0.0f;
+    state[17] = hden > 0.0f ? (float)(env->cfg.height - 1 - hy) / hden : 0.0f;
+
+    state[21] = env->area > 0 ? (float)bfs_count(env, blocked, hx, hy) / (float)env->area : 0.0f;
+
+    /* Ray distance to body or wall, absolute up/right/down/left, normalized. */
+    float ray_den = (float)(env->cfg.width > env->cfg.height ? env->cfg.width : env->cfg.height);
+    for (int d = 0; d < 4; d++) {
+        state[28 + d] = ray_den > 0.0f ? (float)ray_distance(env, d) / ray_den : 0.0f;
+    }
 }

@@ -14,7 +14,7 @@ void config_defaults(Config *cfg) {
     cfg->buffer_capacity = 100000;
     cfg->batch_size = 32;
     cfg->min_replay = 2000;
-    cfg->gamma = 0.95f;
+    cfg->gamma = 0.99f;
     cfg->lr = 1e-3f;
     cfg->eps_start = 1.0f;
     cfg->eps_end = 0.05f;

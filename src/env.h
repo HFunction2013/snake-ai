@@ -5,15 +5,21 @@
 #include <stddef.h>
 
 /* Observation layout, all values in [0,1] except the two signed deltas.
- *   0..2  danger straight / right / left relative to the heading
+ *   0..2  danger straight / right / left one step ahead
  *   3..6  heading one-hot (up, right, down, left)
  *   7..8  sign(food_dx), sign(food_dy)
  *   9..10 normalized food_dx, food_dy in [-1,1]
  *   11    normalized manhattan distance to food in [0,1]
  *   12    snake length / board area
  *   13    steps since last food / board area (capped at 1)
+ *   14..17 wall proximity: left, right, up, down distance to edge, normalized
+ *   18..20 danger straight / right / left two steps ahead
+ *   21    free-space ratio reachable from the head (flood fill)
+ *   22..24 open-neighbor count after the candidate move, straight/right/left
+ *   25..27 reachable free-space ratio after the candidate move
+ *   28..31 ray distance to body or wall, up/right/down/left, normalized
  */
-#define STATE_DIM 14
+#define STATE_DIM 36
 
 typedef enum { ACT_UP = 0, ACT_RIGHT = 1, ACT_DOWN = 2, ACT_LEFT = 3 } Action;
 #define ACTION_COUNT 4
