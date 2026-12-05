@@ -35,6 +35,10 @@ make test            # unit tests
 # Windows (MinGW gcc), from PowerShell
 ./scripts/build.ps1            # -> .\snake-ai.exe
 ./scripts/build.ps1 -Native    # locally tuned (-march=native -ffast-math, ~1.4x faster)
+
+# Windows (MSVC cl.exe), from PowerShell
+./scripts/build-msvc.ps1            # -> .\snake-ai.exe
+./scripts/build-msvc.ps1 -Test      # build test_runner.exe and run the unit tests
 ```
 
 `-march=native` is never enabled by default so binaries stay portable. Expect
