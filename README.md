@@ -250,6 +250,15 @@ needs near-perfect loop routing, which this DQN with hand-crafted features does
 not reach on a CPU budget. A CNN over the raw board, prioritized replay, or an
 actor-critic / PPO method are the likely next steps past this plateau.
 
+### Larger-network experiment
+
+A later attempt used the larger 36-192-192-4 network with batch 64 over 2.74M
+steps (same rewards, gamma, learning rate and epsilon schedule). A 30-episode
+greedy evaluation gave mean 42.4, median 42.5, best 60, mean fill ~30% — below
+the shipped 128-wide policy on every metric, so it was not promoted to
+`models/snake-12.dqn`. Extra capacity alone did not break the self-collision
+plateau on this training budget.
+
 ## Tests
 
 ```bash
