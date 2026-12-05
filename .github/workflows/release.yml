@@ -28,6 +28,7 @@ jobs:
           ./snake-ai.exe help
           ./snake-ai.exe selftest
       - name: Attach exe to the release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" snake-ai.exe --clobber
+        run: gh release upload "${env:GITHUB_REF_NAME}" snake-ai.exe --clobber
