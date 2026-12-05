@@ -6,7 +6,7 @@ at any time, and resume from exactly where it left off. A CPU backend is always
 available; a CUDA backend for the same network is optional.
 
 ```
-  ep 14632 | step 1,200,574 | eps 0.050 | score avg10 24.9 best 47 | upd 1,199,515 | loss 1.184 | cpu | 612 st/s
+  ep 15710 | step 1,500,454 | eps 0.050 | score avg10 31.7 best 54 | upd 1,499,510 | loss 1.084 | cpu | 600 st/s
                 ..:-=+*#%@%=+*#%@%#*+=:-..
 ```
 
@@ -39,6 +39,11 @@ make test            # unit tests
 
 `-march=native` is never enabled by default so binaries stay portable. Expect
 roughly 1.4x on the training step and up to 5x on batched forwards.
+
+Prebuilt artifacts for each tag are on the [Releases page](https://github.com/HFunction2013/snake-ai/releases):
+`snake-12.dqn` (trained policy) and `snake-ai.exe` (Windows x86-64, MinGW
+build). The Windows executable is produced by the CI release workflow, not
+bundled in the git tree.
 
 ### CUDA
 
@@ -99,17 +104,19 @@ it is a sparkline of the last 40 episode scores.
 
 ### Reward shaping
 
-| profile | food | death | per step | closer | notes |
-| --- | --- | --- | --- | --- | --- |
-| `sparse` | +1 | -1 | 0 | 0 | pure game signal, slow to learn |
-| `shaped` | +10 | -15 | -0.002 | +0.05 | default; distance-to-food shaping |
-| `survival` | +10 | -5 | +0.005 | +0.1 | rewards staying alive |
+| profile | food | death | per step | closer | space | notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sparse` | +1 | -1 | 0 | 0 | 0 | pure game signal, slow to learn |
+| `shaped` | +10 | -15 | -0.002 | +0.05 | +0.05 | default; distance and free-space shaping |
+| `survival` | +10 | -5 | +0.005 | +0.1 | 0 | rewards staying alive |
 
 Individual terms can be overridden with `--reward-food`, `--reward-death`,
-`--reward-step`, `--reward-closer`, `--reward-win`. Shaping is a potential-style
-term: it is applied on every non-terminal step as `closer * (old_dist - new_dist)`.
-Eating resets the distance baseline, and a self-collision or wall hit ends the
-episode with the death term. Filling the whole board pays the win bonus.
+`--reward-step`, `--reward-closer`, `--reward-space`, `--reward-win`. The
+`closer` term is a potential-style reward on the Manhattan distance delta; the
+`space` term rewards the change in reachable free-space ratio after the move, so
+the policy avoids backing into pockets. Eating resets the distance baseline, and
+a self-collision or wall hit ends the episode with the death term. Filling the
+whole board pays the win bonus.
 
 ## Checkpoints and resume
 
@@ -194,33 +201,38 @@ two implementations so you can verify your own card before trusting it.
 ## Results
 
 `models/snake-12.dqn` is the shipped checkpoint: a 12x12 board, trained on CPU
-for 1,200,574 environment steps over 14,632 episodes (4 workers, `shaped`
-reward, double DQN, Adam lr 1e-3, gamma 0.99, epsilon 1.0 -> 0.05 over 300k
-steps, replay buffer 100k, two 128-wide hidden layers).
+for 1,500,454 environment steps over 15,710 episodes (4 workers, `shaped`
+reward with free-space retention, double DQN, Adam lr 1e-3, gamma 0.99,
+epsilon 1.0 -> 0.05 over 300k steps, replay buffer 100k, two 128-wide hidden
+layers). Every episode starts from a randomized head position and heading, with
+the food spawned on a random free cell.
 
 Greedy evaluation (no exploration, 30 headless episodes):
 
 | metric | value |
 | --- | --- |
-| mean score | 26.67 |
-| median score | 27 |
-| best episode | 39 |
-| training best score | 47 |
+| mean score | 47.03 |
+| median score | 48 |
+| best episode | 62 |
+| training best score | 54 |
+| mean board fill | ~35% (body length 50 / 144) |
+| best board fill | ~45% (body length 65 / 144) |
 
 Reproduce the run:
 
 ```bash
 ./snake-ai train --workers 4 --width 12 --height 12 --hidden 128 \
-  --steps 1200000 --buffer 100000 --batch 32 --min-replay 2000 \
+  --steps 1500000 --buffer 100000 --batch 32 --min-replay 2000 \
   --gamma 0.99 --lr 1e-3 --eps-decay 300000 --target-sync 500 \
   --save models/snake-12.dqn --save-replay 0 --log runs/train-12x12.csv
 ```
 
-Most deaths are still self-collision in tight loops; the escape-route and
-ray-distance features let it survive longer than the earlier feature set, but
-cutting itself off around its own body remains the main failure mode. A CNN
-over the raw board, prioritized replay, or an actor-critic method are the
-likely next steps past this hand-feature plateau.
+Most deaths are still self-collision in tight loops; the free-space retention
+shaping roughly doubled the average score over the earlier hand-feature model,
+but the policy still cuts itself off around its own body. A 70%+ board fill
+needs near-perfect loop routing, which this DQN with hand-crafted features does
+not reach on a CPU budget. A CNN over the raw board, prioritized replay, or an
+actor-critic / PPO method are the likely next steps past this plateau.
 
 ## Tests
 
