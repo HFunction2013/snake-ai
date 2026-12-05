@@ -42,6 +42,7 @@ typedef struct {
     float reward_death;
     float reward_step;
     float reward_closer; /* scaled by the manhattan distance delta */
+    float reward_space; /* scaled by the reachable free-space ratio delta */
     float reward_win;
 } EnvCfg;
 
@@ -64,6 +65,7 @@ typedef struct {
     int won;
     int end_reason;
     int prev_dist;
+    float prev_free;
     unsigned rng;
     unsigned char *occupied;
 } Env;

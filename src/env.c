@@ -12,6 +12,7 @@ void env_cfg_default(EnvCfg *cfg, int width, int height) {
     cfg->reward_death = -15.0f;
     cfg->reward_step = -0.002f;
     cfg->reward_closer = 0.05f;
+    cfg->reward_space = 0.05f;
     cfg->reward_win = 20.0f;
 }
 
@@ -35,6 +36,11 @@ void env_free(Env *env) {
     env->cells = NULL;
     env->occupied = NULL;
 }
+
+static void step_dir(int dir, int *dx, int *dy);
+static void build_blocked(const Env *env, unsigned char *blocked);
+static int bfs_count(const Env *env, const unsigned char *blocked, int sx, int sy);
+static float free_ratio(const Env *env);
 
 static int idx(const Env *env, int x, int y) { return y * env->cfg.width + x; }
 
@@ -70,16 +76,31 @@ static void spawn_food(Env *env) {
 }
 
 void env_reset(Env *env) {
-    int cx = env->cfg.width / 2;
-    int cy = env->cfg.height / 2;
-    env->len = 3;
-    env->cells[0].x = cx;
-    env->cells[0].y = cy;
-    env->cells[1].x = cx - 1;
-    env->cells[1].y = cy;
-    env->cells[2].x = cx - 2;
-    env->cells[2].y = cy;
-    env->dir = ACT_RIGHT;
+    int w = env->cfg.width;
+    int h = env->cfg.height;
+
+    if (w < 6 || h < 6) {
+        /* Tiny boards: keep the classic centered horizontal start. */
+        int cx = w / 2, cy = h / 2;
+        env->len = 3;
+        env->cells[0].x = cx; env->cells[0].y = cy;
+        env->cells[1].x = cx - 1; env->cells[1].y = cy;
+        env->cells[2].x = cx - 2; env->cells[2].y = cy;
+        env->dir = ACT_RIGHT;
+    } else {
+        /* Random head position and heading every episode. Keep a two-cell margin
+         * so the two tail segments placed behind the head stay inside the board. */
+        int hx = 2 + rng_int(&env->rng, w - 4);
+        int hy = 2 + rng_int(&env->rng, h - 4);
+        int dir = rng_int(&env->rng, 4);
+        int dx, dy;
+        step_dir(dir, &dx, &dy);
+        env->len = 3;
+        env->cells[0].x = hx; env->cells[0].y = hy;
+        env->cells[1].x = hx - dx; env->cells[1].y = hy - dy;
+        env->cells[2].x = hx - 2 * dx; env->cells[2].y = hy - 2 * dy;
+        env->dir = dir;
+    }
     env->steps = 0;
     env->steps_since_food = 0;
     env->score = 0;
@@ -89,6 +110,7 @@ void env_reset(Env *env) {
     spawn_food(env);
     rebuild_occupancy(env);
     env->prev_dist = abs(env->food.x - env->cells[0].x) + abs(env->food.y - env->cells[0].y);
+    env->prev_free = free_ratio(env);
 }
 
 int env_action_is_valid(const Env *env, int action) {
@@ -105,8 +127,17 @@ static void step_dir(int dir, int *dx, int *dy) {
     }
 }
 
+/* Reachable free-space ratio from the current head, for retention shaping. */
+static float free_ratio(const Env *env) {
+    unsigned char blocked[4096];
+    build_blocked(env, blocked);
+    int c = bfs_count(env, blocked, env->cells[0].x, env->cells[0].y);
+    return env->area > 0 ? (float)c / (float)env->area : 0.0f;
+}
+
 void env_step(Env *env, int action, float *reward, int *done) {
     float r = env->cfg.reward_step;
+    float free_before = env->prev_free;
     int dx, dy;
 
     if (action < 0 || action >= ACTION_COUNT) action = env->dir;
@@ -157,6 +188,9 @@ void env_step(Env *env, int action, float *reward, int *done) {
         spawn_food(env);
         rebuild_occupancy(env);
         env->prev_dist = env->won ? 0 : abs(env->food.x - nx) + abs(env->food.y - ny);
+        float free_after = free_ratio(env);
+        r += env->cfg.reward_space * (free_after - free_before);
+        env->prev_free = free_after;
         env->steps++;
         if (env->won) {
             env->end_reason = END_WIN;
@@ -174,12 +208,16 @@ void env_step(Env *env, int action, float *reward, int *done) {
     env->cells[0] = new_head;
     env->steps++;
     env->steps_since_food++;
+    rebuild_occupancy(env);
 
     int dist = abs(env->food.x - nx) + abs(env->food.y - ny);
     r += env->cfg.reward_closer * (float)(env->prev_dist - dist);
+    float free_after = free_ratio(env);
+    r += env->cfg.reward_space * (free_after - free_before);
+    env->prev_free = free_after;
     env->prev_dist = dist;
 
-    int max_steps = env->cfg.max_episode_steps > 0 ? env->cfg.max_episode_steps : 4 * env->area;
+    int max_steps = env->cfg.max_episode_steps > 0 ? env->cfg.max_episode_steps : 8 * env->area;
     *reward = r;
     *done = env->steps >= max_steps;
     if (*done) env->end_reason = END_TIMEOUT;

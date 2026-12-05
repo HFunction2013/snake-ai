@@ -124,9 +124,10 @@ static void test_env_collisions(void) {
 
     /* Reverse input is ignored instead of killing the snake. */
     env_reset(&env);
+    int start_dir = env.dir;
     done = 0;
-    env_step(&env, (env.dir + 2) % ACTION_COUNT, &reward, &done);
-    CHECK(!done && env.dir == ACT_RIGHT, "reverse input should be ignored");
+    env_step(&env, (start_dir + 2) % ACTION_COUNT, &reward, &done);
+    CHECK(!done && env.dir == start_dir, "reverse input should be ignored");
     env_free(&env);
 
     /* Step cap truncation. */

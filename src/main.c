@@ -45,7 +45,7 @@ static const char *USAGE =
     "  --double-dqn 0|1            double DQN targets (default 1)\n"
     "  --huber F                   Huber clip for TD error, 0 = MSE (default 1.0)\n"
     "  --reward-profile NAME       sparse | shaped | survival | custom\n"
-    "  --reward-food F --reward-death F --reward-step F --reward-closer F --reward-win F\n"
+    "  --reward-food F --reward-death F --reward-step F --reward-closer F --reward-space F --reward-win F\n"
     "  --seed N                    RNG seed\n"
     "  --device cpu|cuda           compute backend (cuda needs CUDA=1 build)\n"
     "  --visual                    render the game while training (1 worker)\n"
@@ -77,6 +77,7 @@ static void apply_reward_profile(Config *cfg, const char *name) {
         cfg->env.reward_death = -1.0f;
         cfg->env.reward_step = 0.0f;
         cfg->env.reward_closer = 0.0f;
+        cfg->env.reward_space = 0.0f;
         cfg->env.reward_win = 2.0f;
     } else if (!strcmp(name, "shaped")) {
         env_cfg_default(&cfg->env, cfg->env.width, cfg->env.height);
@@ -86,6 +87,7 @@ static void apply_reward_profile(Config *cfg, const char *name) {
         cfg->env.reward_death = -5.0f;
         cfg->env.reward_step = 0.005f;
         cfg->env.reward_closer = 0.1f;
+        cfg->env.reward_space = 0.0f;
         cfg->env.reward_win = 20.0f;
     } else if (!strcmp(name, "custom")) {
         /* keep whatever was set explicitly */
@@ -131,6 +133,8 @@ static void parse_common(int argc, char **argv, Config *cfg, int start) {
         else if (!strcmp(a, "--reward-step")) cfg->env.reward_step = (float)atof(arg_value(argc, argv, &i));
         else if (!strcmp(a, "--reward-closer"))
             cfg->env.reward_closer = (float)atof(arg_value(argc, argv, &i));
+        else if (!strcmp(a, "--reward-space"))
+            cfg->env.reward_space = (float)atof(arg_value(argc, argv, &i));
         else if (!strcmp(a, "--reward-win")) cfg->env.reward_win = (float)atof(arg_value(argc, argv, &i));
         else if (!strcmp(a, "--seed")) cfg->seed = (unsigned)strtoul(arg_value(argc, argv, &i), NULL, 10);
         else if (!strcmp(a, "--device")) {
@@ -187,9 +191,10 @@ static int run_info(const Config *cfg) {
     printf("training   : batch %d, gamma %.3f, lr %.4g, double-dqn %s, huber %.2f\n",
            stored.batch_size, (double)stored.gamma, (double)stored.lr,
            stored.double_dqn ? "on" : "off", (double)stored.huber_delta);
-    printf("rewards    : food %+.2f death %+.2f step %+.3f closer %+.2f\n",
+    printf("rewards    : food %+.2f death %+.2f step %+.3f closer %+.2f space %+.2f\n",
            (double)stored.env.reward_food, (double)stored.env.reward_death,
-           (double)stored.env.reward_step, (double)stored.env.reward_closer);
+           (double)stored.env.reward_step, (double)stored.env.reward_closer,
+           (double)stored.env.reward_space);
     return 0;
 }
 
