@@ -37,7 +37,7 @@ static int g_shape_in = 0, g_shape_hidden = 0, g_shape_out = 0, g_shape_np = 0;
 static float **g_h1 = NULL, **g_h2 = NULL, **g_dh1 = NULL, **g_dh2 = NULL, **g_partial = NULL;
 
 static void pool_free_scratch(void) {
-    if (!g_pool) return;
+    if (!g_h1) return;
     for (int t = 0; t < g_pool_n; t++) {
         free(g_h1[t]); free(g_h2[t]); free(g_dh1[t]); free(g_dh2[t]); free(g_partial[t]);
     }

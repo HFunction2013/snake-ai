@@ -303,7 +303,7 @@ static int ray_distance(const Env *env, int dir) {
 }
 
 void env_observe(const Env *env, float *state) {
-    memset(state, 0.0f, sizeof(float) * STATE_DIM);
+    memset(state, 0, sizeof(float) * STATE_DIM);
 
     unsigned char blocked[4096];
     build_blocked(env, blocked);

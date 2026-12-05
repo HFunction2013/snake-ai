@@ -147,6 +147,7 @@ struct PortPool {
     int gen;
     int done_count;
     int stop;
+    int ready;
 };
 
 typedef struct {
@@ -166,6 +167,10 @@ static DWORD WINAPI pool_worker_win(LPVOID pv) {
         if (pool->stop) {
             LeaveCriticalSection(&pool->cs);
             break;
+        }
+        if (!pool->ready) {
+            LeaveCriticalSection(&pool->cs);
+            continue;
         }
         PortPoolFn fn = pool->fn;
         void *fnarg = pool->arg;
@@ -245,6 +250,7 @@ void port_pool_parallel(PortPool *p, PortPoolFn fn, void *arg, int items) {
     p->arg = arg;
     p->items = items;
     p->done_count = 0;
+    p->ready = 1;
     p->gen++;
     LeaveCriticalSection(&p->cs);
 
@@ -394,6 +400,7 @@ struct PortPool {
     int gen;
     int done_count;
     int stop;
+    int ready;
 };
 
 typedef struct {
@@ -410,7 +417,7 @@ static void *pool_worker_posix(void *p) {
     pthread_mutex_lock(&pool->m);
     int last_gen = -1;
     while (!pool->stop) {
-        while (!pool->stop && pool->gen == last_gen)
+        while (!pool->stop && (!pool->ready || pool->gen == last_gen))
             pthread_cond_wait(&pool->work_cond, &pool->m);
         if (pool->stop) break;
         PortPoolFn fn = pool->fn;
@@ -482,6 +489,7 @@ void port_pool_parallel(PortPool *p, PortPoolFn fn, void *arg, int items) {
     p->arg = arg;
     p->items = items;
     p->done_count = 0;
+    p->ready = 1;
     p->gen++;
     pthread_cond_broadcast(&p->work_cond);
     while (p->done_count < p->n) pthread_cond_wait(&p->done_cond, &p->m);
