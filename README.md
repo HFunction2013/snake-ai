@@ -14,7 +14,7 @@ available; a CUDA backend for the same network is optional.
 
 - DQN with a 36-128-128-4 MLP, double DQN targets, Huber-clipped TD error and Adam.
 - Terminal renderer (single buffered write per frame, no flicker) with colours and a score sparkline.
-- Parallel training: N environment actors share one replay buffer; the learner is paced by back-pressure so actors never run more than `--max-lag` steps ahead of the weights they are feeding.
+- Parallel training: N environment actors share one replay buffer; the learner is paced by back-pressure so actors never run more than `--max-lag` steps ahead of the weights they are feeding. The CPU learner also shards each batch's forward and backward passes over a persistent worker pool, with per-thread scratch and partial-gradient buffers reduced before the Adam step.
 - Crash-safe checkpoints: written to a temp file and atomically renamed. Checkpoints carry weights, target weights, Adam moments, the replay buffer (optional), epsilon, step/episode counters and the full run configuration.
 - Configurable reward shaping (`sparse`, `shaped`, `survival` or per-term overrides).
 - CSV episode log for plotting, per-episode end reason (`wall`, `self`, `win`, `timeout`).
@@ -184,12 +184,24 @@ trajectory stays reproducible for `--workers 1`.
 
 ## Performance
 
-Measured on one core of a 16-thread desktop CPU (gcc, batch 32, 128-128 MLP):
+The CPU learner keeps a persistent worker pool: each batch's forward and
+backward passes are split across workers, using per-thread activation scratch
+and per-thread partial gradient buffers. The main thread reduces the partials
+into the shared gradient buffer and then runs the Adam step. Actors keep their
+own threads as before.
 
-| build | gradient steps/s | batched forwards/s |
-| --- | --- | --- |
-| `-O3` | ~640 | ~1,900 |
-| `-O3 -march=native -ffast-math` | ~920 | ~10,600 |
+Measured on an 8-core / 16-thread Ryzen 7 5800H laptop, gcc 8.1.0, `-O3`,
+batch 32, 36-128-128-4 MLP:
+
+| learner threads | gradient steps/s | batched forwards/s | end-to-end train (12x12, 8 actors) |
+| --- | --- | --- | --- |
+| 1 (serial) | ~610 | ~1,600 | ~370 steps/s |
+| 8 | ~1,780 | ~10,000 | ~1,330 steps/s |
+
+Larger batches and hidden layers parallelize better: the 8-thread pool gives
+roughly 3x on batch 32 and 4.5-5.4x on batch 128 versus the serial learner.
+Set `SNAKE_POOL_THREADS=1` to force the serial path, or another number to cap
+the pool size.
 
 A 12x12 policy is trained in a few minutes on CPU. The GPU backend is included
 because the task asked for it and because it makes larger networks and batches
@@ -262,7 +274,7 @@ src/dqn.c        targets, batch updates, epsilon-greedy
 src/ckpt.c       binary checkpoint format
 src/train.c      actors, learner loop, back-pressure, HUD, CSV
 src/play.c       playback and human mode
-src/port.c       threads, monotonic clock, raw keyboard, ANSI, mkdir
+src/port.c       threads, worker pool, monotonic clock, raw keyboard, ANSI, mkdir
 tests/           unit tests
 scripts/         build / train / play helpers (bash and PowerShell)
 ```

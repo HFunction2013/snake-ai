@@ -6,6 +6,9 @@
 #include <signal.h>
 
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <conio.h>
@@ -32,6 +35,17 @@ static void on_sigint(int sig) {
 }
 
 void port_install_sigint(void) { signal(SIGINT, on_sigint); }
+
+int port_hardware_threads(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
 
 int port_mkdir(const char *path) {
 #ifdef _WIN32
@@ -120,6 +134,126 @@ void port_thread_join(PortThread *t) {
     CloseHandle(t->handle);
     free(t);
 }
+
+struct PortPool {
+    CRITICAL_SECTION cs;
+    HANDLE *work;   /* per-worker auto-reset events */
+    HANDLE done;     /* manual-reset event, signaled when all chunks finish */
+    HANDLE *threads;
+    int n;
+    PortPoolFn fn;
+    void *arg;
+    int items;
+    int gen;
+    int done_count;
+    int stop;
+};
+
+typedef struct {
+    PortPool *pool;
+    int tid;
+} WinPoolArg;
+
+static DWORD WINAPI pool_worker_win(LPVOID pv) {
+    WinPoolArg *a = (WinPoolArg *)pv;
+    PortPool *pool = a->pool;
+    int tid = a->tid;
+    free(a);
+
+    for (;;) {
+        WaitForSingleObject(pool->work[tid], INFINITE);
+        EnterCriticalSection(&pool->cs);
+        if (pool->stop) {
+            LeaveCriticalSection(&pool->cs);
+            break;
+        }
+        PortPoolFn fn = pool->fn;
+        void *fnarg = pool->arg;
+        int items = pool->items;
+        LeaveCriticalSection(&pool->cs);
+
+        int begin = tid * items / pool->n;
+        int end = (tid + 1) * items / pool->n;
+        fn(fnarg, tid, begin, end);
+
+        EnterCriticalSection(&pool->cs);
+        pool->done_count++;
+        if (pool->done_count == pool->n) SetEvent(pool->done);
+        LeaveCriticalSection(&pool->cs);
+    }
+    return 0;
+}
+
+PortPool *port_pool_create(int threads) {
+    if (threads < 1) threads = 1;
+    PortPool *p = (PortPool *)calloc(1, sizeof(PortPool));
+    if (!p) return NULL;
+    InitializeCriticalSection(&p->cs);
+    p->n = threads;
+    p->threads = (HANDLE *)malloc(sizeof(HANDLE) * (size_t)threads);
+    p->work = (HANDLE *)malloc(sizeof(HANDLE) * (size_t)threads);
+    if (!p->threads || !p->work) {
+        free(p->threads); free(p->work);
+        DeleteCriticalSection(&p->cs); free(p);
+        return NULL;
+    }
+    p->done = CreateEvent(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < threads; i++) {
+        p->work[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+        WinPoolArg *a = (WinPoolArg *)malloc(sizeof(WinPoolArg));
+        if (!a || !p->work[i]) break;
+        a->pool = p;
+        a->tid = i;
+        p->threads[i] = CreateThread(NULL, 0, pool_worker_win, a, 0, NULL);
+        if (!p->threads[i]) { free(a); break; }
+    }
+    return p;
+}
+
+void port_pool_destroy(PortPool *p) {
+    if (!p) return;
+    EnterCriticalSection(&p->cs);
+    p->stop = 1;
+    LeaveCriticalSection(&p->cs);
+    for (int i = 0; i < p->n; i++) {
+        if (p->work) SetEvent(p->work[i]);
+    }
+    for (int i = 0; i < p->n; i++) {
+        if (p->threads && p->threads[i]) {
+            WaitForSingleObject(p->threads[i], INFINITE);
+            CloseHandle(p->threads[i]);
+        }
+    }
+    if (p->done) CloseHandle(p->done);
+    for (int i = 0; i < p->n; i++) {
+        if (p->work && p->work[i]) CloseHandle(p->work[i]);
+    }
+    free(p->work);
+    free(p->threads);
+    DeleteCriticalSection(&p->cs);
+    free(p);
+}
+
+void port_pool_parallel(PortPool *p, PortPoolFn fn, void *arg, int items) {
+    if (!p) return;
+    if (p->n <= 1 || items <= 0) {
+        if (fn) fn(arg, 0, 0, items);
+        return;
+    }
+    EnterCriticalSection(&p->cs);
+    p->fn = fn;
+    p->arg = arg;
+    p->items = items;
+    p->done_count = 0;
+    p->gen++;
+    LeaveCriticalSection(&p->cs);
+
+    ResetEvent(p->done);
+    for (int i = 0; i < p->n; i++) SetEvent(p->work[i]);
+    WaitForSingleObject(p->done, INFINITE);
+}
+
+int port_pool_threads(PortPool *p) { return p ? p->n : 0; }
 
 double port_now_seconds(void) {
     static LARGE_INTEGER freq;
@@ -247,6 +381,114 @@ void port_thread_join(PortThread *t) {
     pthread_join(t->tid, NULL);
     free(t);
 }
+
+struct PortPool {
+    pthread_mutex_t m;
+    pthread_cond_t work_cond;
+    pthread_cond_t done_cond;
+    pthread_t *threads;
+    int n;
+    PortPoolFn fn;
+    void *arg;
+    int items;
+    int gen;
+    int done_count;
+    int stop;
+};
+
+typedef struct {
+    PortPool *pool;
+    int tid;
+} PosixPoolArg;
+
+static void *pool_worker_posix(void *p) {
+    PosixPoolArg *a = (PosixPoolArg *)p;
+    PortPool *pool = a->pool;
+    int tid = a->tid;
+    free(a);
+
+    pthread_mutex_lock(&pool->m);
+    int last_gen = -1;
+    while (!pool->stop) {
+        while (!pool->stop && pool->gen == last_gen)
+            pthread_cond_wait(&pool->work_cond, &pool->m);
+        if (pool->stop) break;
+        PortPoolFn fn = pool->fn;
+        void *fnarg = pool->arg;
+        int items = pool->items;
+        int gen = pool->gen;
+        pthread_mutex_unlock(&pool->m);
+
+        int begin = tid * items / pool->n;
+        int end = (tid + 1) * items / pool->n;
+        fn(fnarg, tid, begin, end);
+
+        pthread_mutex_lock(&pool->m);
+        pool->done_count++;
+        last_gen = gen;
+        if (pool->done_count == pool->n) pthread_cond_signal(&pool->done_cond);
+    }
+    pthread_mutex_unlock(&pool->m);
+    return NULL;
+}
+
+PortPool *port_pool_create(int threads) {
+    if (threads < 1) threads = 1;
+    PortPool *p = (PortPool *)calloc(1, sizeof(PortPool));
+    if (!p) return NULL;
+    if (pthread_mutex_init(&p->m, NULL) != 0) { free(p); return NULL; }
+    pthread_cond_init(&p->work_cond, NULL);
+    pthread_cond_init(&p->done_cond, NULL);
+    p->n = threads;
+    p->threads = (pthread_t *)malloc(sizeof(pthread_t) * (size_t)threads);
+    if (!p->threads) { port_pool_destroy(p); return NULL; }
+    for (int i = 0; i < threads; i++) {
+        PosixPoolArg *a = (PosixPoolArg *)malloc(sizeof(PosixPoolArg));
+        if (!a) break;
+        a->pool = p;
+        a->tid = i;
+        if (pthread_create(&p->threads[i], NULL, pool_worker_posix, a) != 0) {
+            free(a);
+            break;
+        }
+    }
+    return p;
+}
+
+void port_pool_destroy(PortPool *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->m);
+    p->stop = 1;
+    pthread_cond_broadcast(&p->work_cond);
+    pthread_mutex_unlock(&p->m);
+    for (int i = 0; i < p->n; i++) {
+        if (p->threads) pthread_join(p->threads[i], NULL);
+    }
+    free(p->threads);
+    pthread_cond_destroy(&p->work_cond);
+    pthread_cond_destroy(&p->done_cond);
+    pthread_mutex_destroy(&p->m);
+    free(p);
+}
+
+void port_pool_parallel(PortPool *p, PortPoolFn fn, void *arg, int items) {
+    if (!p) return;
+    if (p->n <= 1 || items <= 0) {
+        if (fn) fn(arg, 0, 0, items);
+        return;
+    }
+    pthread_mutex_lock(&p->m);
+    p->fn = fn;
+    p->arg = arg;
+    p->items = items;
+    p->done_count = 0;
+    p->gen++;
+    pthread_cond_broadcast(&p->work_cond);
+    while (p->done_count < p->n) pthread_cond_wait(&p->done_cond, &p->m);
+    pthread_mutex_unlock(&p->m);
+}
+
+int port_pool_threads(PortPool *p) { return p ? p->n : 0; }
 
 double port_now_seconds(void) {
     struct timespec ts;

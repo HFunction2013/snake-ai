@@ -17,6 +17,19 @@ void port_mutex_unlock(PortMutex *m);
 PortThread *port_thread_start(PortThreadFn fn, void *arg);
 void port_thread_join(PortThread *t);
 
+/* Persistent worker pool for batched CPU work. port_pool_parallel splits
+ * [0, items) across the pool and blocks until every chunk has finished. */
+typedef struct PortPool PortPool;
+typedef void (*PortPoolFn)(void *arg, int tid, int begin, int end);
+
+PortPool *port_pool_create(int threads);
+void port_pool_destroy(PortPool *pool);
+void port_pool_parallel(PortPool *pool, PortPoolFn fn, void *arg, int items);
+int port_pool_threads(PortPool *pool);
+
+/* Number of online logical CPUs (falls back to 1 when unknown). */
+int port_hardware_threads(void);
+
 /* Monotonic wall clock in seconds. */
 double port_now_seconds(void);
 void port_sleep_ms(unsigned ms);

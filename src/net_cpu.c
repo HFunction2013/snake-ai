@@ -1,5 +1,6 @@
 /* CPU reference implementation of the MLP. Plain loops, -O3 friendly. */
 #include "net_internal.h"
+#include "port.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,6 +27,71 @@ typedef struct {
     float *dh1;
     float *dh2;
 } NetCpu;
+
+/* Persistent CPU worker pool shared by all NetCpu instances in this process.
+ * Per-thread scratch buffers and partial gradient accumulators live here so a
+ * parallel batch never touches another thread's state. */
+static PortPool *g_pool = NULL;
+static int g_pool_n = 0;
+static int g_shape_in = 0, g_shape_hidden = 0, g_shape_out = 0, g_shape_np = 0;
+static float **g_h1 = NULL, **g_h2 = NULL, **g_dh1 = NULL, **g_dh2 = NULL, **g_partial = NULL;
+
+static void pool_free_scratch(void) {
+    if (!g_pool) return;
+    for (int t = 0; t < g_pool_n; t++) {
+        free(g_h1[t]); free(g_h2[t]); free(g_dh1[t]); free(g_dh2[t]); free(g_partial[t]);
+    }
+    free(g_h1); free(g_h2); free(g_dh1); free(g_dh2); free(g_partial);
+    g_h1 = g_h2 = g_dh1 = g_dh2 = g_partial = NULL;
+}
+
+/* Returns the number of worker threads available (1 means serial fallback). */
+static int pool_ensure(NetCpu *n) {
+    if (g_pool && g_shape_in == n->in_dim && g_shape_hidden == n->hidden &&
+        g_shape_out == n->out_dim && g_shape_np == n->nparams) {
+        return g_pool_n;
+    }
+    if (g_pool) {
+        port_pool_destroy(g_pool);
+        g_pool = NULL;
+        pool_free_scratch();
+    }
+
+    int nt;
+    const char *override = getenv("SNAKE_POOL_THREADS");
+    if (override && *override) {
+        nt = atoi(override);
+        if (nt < 1) nt = 1;
+    } else {
+        int hw = port_hardware_threads();
+        nt = hw > 8 ? 8 : hw;
+        if (nt < 2) nt = 1;
+    }
+    g_shape_in = n->in_dim;
+    g_shape_hidden = n->hidden;
+    g_shape_out = n->out_dim;
+    g_shape_np = n->nparams;
+    g_pool_n = nt;
+    if (nt <= 1) return 1;
+
+    g_pool = port_pool_create(nt);
+    if (!g_pool) { g_pool_n = 1; return 1; }
+
+    size_t np = (size_t)n->nparams;
+    g_h1 = (float **)calloc((size_t)nt, sizeof(float *));
+    g_h2 = (float **)calloc((size_t)nt, sizeof(float *));
+    g_dh1 = (float **)calloc((size_t)nt, sizeof(float *));
+    g_dh2 = (float **)calloc((size_t)nt, sizeof(float *));
+    g_partial = (float **)calloc((size_t)nt, sizeof(float *));
+    for (int t = 0; t < nt; t++) {
+        g_h1[t] = (float *)calloc((size_t)n->hidden, sizeof(float));
+        g_h2[t] = (float *)calloc((size_t)n->hidden, sizeof(float));
+        g_dh1[t] = (float *)calloc((size_t)n->hidden, sizeof(float));
+        g_dh2[t] = (float *)calloc((size_t)n->hidden, sizeof(float));
+        g_partial[t] = (float *)calloc(np, sizeof(float));
+    }
+    return nt;
+}
 
 static void bind_views(NetCpu *n) {
     float *p = n->params;
@@ -91,33 +157,60 @@ void *net_cpu_create(int in_dim, int hidden, int out_dim, unsigned seed, char *e
     return n;
 }
 
-static void cpu_forward(void *impl, const float *x, float *q) {
-    NetCpu *n = (NetCpu *)impl;
+static void forward_sample(const NetCpu *n, float *h1, float *h2, const float *x, float *q) {
     for (int j = 0; j < n->hidden; j++) {
         const float *row = n->w1 + (size_t)j * n->in_dim;
         float s = n->b1[j];
         for (int k = 0; k < n->in_dim; k++) s += row[k] * x[k];
-        n->h1[j] = s > 0.0f ? s : 0.0f;
+        h1[j] = s > 0.0f ? s : 0.0f;
     }
     for (int j = 0; j < n->hidden; j++) {
         const float *row = n->w2 + (size_t)j * n->hidden;
         float s = n->b2[j];
-        for (int k = 0; k < n->hidden; k++) s += row[k] * n->h1[k];
-        n->h2[j] = s > 0.0f ? s : 0.0f;
+        for (int k = 0; k < n->hidden; k++) s += row[k] * h1[k];
+        h2[j] = s > 0.0f ? s : 0.0f;
     }
     for (int j = 0; j < n->out_dim; j++) {
         const float *row = n->w3 + (size_t)j * n->hidden;
         float s = n->b3[j];
-        for (int k = 0; k < n->hidden; k++) s += row[k] * n->h2[k];
+        for (int k = 0; k < n->hidden; k++) s += row[k] * h2[k];
         q[j] = s;
+    }
+}
+
+static void cpu_forward(void *impl, const float *x, float *q) {
+    NetCpu *n = (NetCpu *)impl;
+    forward_sample(n, n->h1, n->h2, x, q);
+}
+
+typedef struct {
+    const NetCpu *n;
+    const float *xs;
+    float *q;
+} FwdJob;
+
+static void fwd_chunk(void *arg, int tid, int begin, int end) {
+    FwdJob *j = (FwdJob *)arg;
+    const NetCpu *n = j->n;
+    float *h1 = g_h1[tid];
+    float *h2 = g_h2[tid];
+    for (int i = begin; i < end; i++) {
+        forward_sample(n, h1, h2, j->xs + (size_t)i * n->in_dim,
+                       j->q + (size_t)i * n->out_dim);
     }
 }
 
 static void cpu_forward_batch(void *impl, const float *xs, int batch, float *q) {
     NetCpu *n = (NetCpu *)impl;
-    for (int b = 0; b < batch; b++) {
-        cpu_forward(impl, xs + (size_t)b * n->in_dim, q + (size_t)b * n->out_dim);
+    int nt = pool_ensure(n);
+    if (nt <= 1 || batch <= 1) {
+        for (int b = 0; b < batch; b++) {
+            cpu_forward(impl, xs + (size_t)b * n->in_dim, q + (size_t)b * n->out_dim);
+        }
+        return;
     }
+    FwdJob job = {n, xs, q};
+    port_pool_parallel(g_pool, fwd_chunk, &job, batch);
 }
 
 static void cpu_copy(void *dst_impl, void *src_impl) {
@@ -129,65 +222,89 @@ static void cpu_copy(void *dst_impl, void *src_impl) {
     dst->adam_t = src->adam_t;
 }
 
-static void cpu_train_batch(void *impl, const float *states, const int *actions,
-                            const float *targets, int batch, float lr, float huber_delta) {
-    NetCpu *n = (NetCpu *)impl;
-    const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
-    float qbuf[64];
+typedef struct {
+    const NetCpu *n;
+    const float *states;
+    const int *actions;
+    const float *targets;
+    float huber;
+} TrainJob;
 
-    memset(n->grads, 0, sizeof(float) * (size_t)n->nparams);
+/* Accumulate one sample's gradients into g (n->grads or a per-thread partial). */
+static void sample_grad(const NetCpu *n, float *h1, float *h2, float *dh1, float *dh2,
+                        float *g, const float *x, int a, float target, float huber, float *q) {
+    forward_sample(n, h1, h2, x, q);
+    if (a < 0 || a >= n->out_dim) return;
 
-    for (int b = 0; b < batch; b++) {
-        const float *x = states + (size_t)b * n->in_dim;
-        float *q = qbuf;
-        int heap_q = 0;
-        if (n->out_dim > 64) {
-            q = (float *)malloc(sizeof(float) * (size_t)n->out_dim);
-            if (!q) return;
-            heap_q = 1;
-        }
-        cpu_forward(impl, x, q);
+    const ptrdiff_t off_db1 = n->db1 - n->grads;
+    const ptrdiff_t off_dw2 = n->dw2 - n->grads;
+    const ptrdiff_t off_db2 = n->db2 - n->grads;
+    const ptrdiff_t off_dw3 = n->dw3 - n->grads;
+    const ptrdiff_t off_db3 = n->db3 - n->grads;
+    float *dw1 = g;
+    float *db1 = g + off_db1;
+    float *dw2 = g + off_dw2;
+    float *db2 = g + off_db2;
+    float *dw3 = g + off_dw3;
+    float *db3 = g + off_db3;
 
-        int a = actions[b];
-        if (a >= 0 && a < n->out_dim) {
-            float d = net_td_grad(q[a], targets[b], huber_delta);
+    float d = net_td_grad(q[a], target, huber);
 
-            for (int k = 0; k < n->hidden; k++) n->dw3[(size_t)a * n->hidden + k] += d * n->h2[k];
-            n->db3[a] += d;
+    for (int k = 0; k < n->hidden; k++) dw3[(size_t)a * n->hidden + k] += d * h2[k];
+    db3[a] += d;
 
-            for (int k = 0; k < n->hidden; k++)
-                n->dh2[k] = n->h2[k] > 0.0f ? d * n->w3[(size_t)a * n->hidden + k] : 0.0f;
+    for (int k = 0; k < n->hidden; k++)
+        dh2[k] = h2[k] > 0.0f ? d * n->w3[(size_t)a * n->hidden + k] : 0.0f;
 
-            for (int j = 0; j < n->hidden; j++) {
-                float g = n->dh2[j];
-                if (g == 0.0f) continue;
-                float *row = n->dw2 + (size_t)j * n->hidden;
-                for (int k = 0; k < n->hidden; k++) row[k] += g * n->h1[k];
-                n->db2[j] += g;
-            }
-            for (int k = 0; k < n->hidden; k++) {
-                float s = 0.0f;
-                for (int j = 0; j < n->hidden; j++)
-                    s += n->dh2[j] * n->w2[(size_t)j * n->hidden + k];
-                n->dh1[k] = n->h1[k] > 0.0f ? s : 0.0f;
-            }
-            for (int j = 0; j < n->hidden; j++) {
-                float g = n->dh1[j];
-                if (g == 0.0f) continue;
-                float *row = n->dw1 + (size_t)j * n->in_dim;
-                for (int k = 0; k < n->in_dim; k++) row[k] += g * x[k];
-                n->db1[j] += g;
-            }
-        }
-        if (heap_q) free(q);
+    for (int j = 0; j < n->hidden; j++) {
+        float gv = dh2[j];
+        if (gv == 0.0f) continue;
+        float *row = dw2 + (size_t)j * n->hidden;
+        for (int k = 0; k < n->hidden; k++) row[k] += gv * h1[k];
+        db2[j] += gv;
     }
+    for (int k = 0; k < n->hidden; k++) {
+        float s = 0.0f;
+        for (int j = 0; j < n->hidden; j++)
+            s += dh2[j] * n->w2[(size_t)j * n->hidden + k];
+        dh1[k] = h1[k] > 0.0f ? s : 0.0f;
+    }
+    for (int j = 0; j < n->hidden; j++) {
+        float gv = dh1[j];
+        if (gv == 0.0f) continue;
+        float *row = dw1 + (size_t)j * n->in_dim;
+        for (int k = 0; k < n->in_dim; k++) row[k] += gv * x[k];
+        db1[j] += gv;
+    }
+}
 
-    float scale = 1.0f / (float)batch;
+static void train_chunk(void *arg, int tid, int begin, int end) {
+    TrainJob *j = (TrainJob *)arg;
+    const NetCpu *n = j->n;
+    float *h1 = g_h1[tid], *h2 = g_h2[tid], *dh1 = g_dh1[tid], *dh2 = g_dh2[tid];
+    float *partial = g_partial[tid];
+    float qbuf[64];
+    float *q = qbuf;
+    int heap_q = 0;
+    if (n->out_dim > 64) {
+        q = (float *)malloc(sizeof(float) * (size_t)n->out_dim);
+        if (!q) return;
+        heap_q = 1;
+    }
+    for (int i = begin; i < end; i++) {
+        sample_grad(n, h1, h2, dh1, dh2, partial,
+                    j->states + (size_t)i * n->in_dim, j->actions[i], j->targets[i],
+                    j->huber, q);
+    }
+    if (heap_q) free(q);
+}
+
+static void adam_step(NetCpu *n, float lr, float scale) {
+    const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
     n->adam_t++;
     float bc1 = 1.0f - (float)pow((double)beta1, (double)n->adam_t);
     float bc2 = 1.0f - (float)pow((double)beta2, (double)n->adam_t);
     float step = lr * (float)sqrt((double)bc2) / bc1;
-
     for (int i = 0; i < n->nparams; i++) {
         float g = n->grads[i] * scale;
         float m = beta1 * n->adam_m[i] + (1.0f - beta1) * g;
@@ -196,6 +313,48 @@ static void cpu_train_batch(void *impl, const float *states, const int *actions,
         n->adam_v[i] = v;
         n->params[i] -= step * m / (float)(sqrt((double)v) + (double)eps);
     }
+}
+
+static void cpu_train_batch(void *impl, const float *states, const int *actions,
+                            const float *targets, int batch, float lr, float huber_delta) {
+    NetCpu *n = (NetCpu *)impl;
+    if (batch <= 0) return;
+    int nt = pool_ensure(n);
+    float scale = 1.0f / (float)batch;
+
+    if (nt <= 1) {
+        memset(n->grads, 0, sizeof(float) * (size_t)n->nparams);
+        float qbuf[64];
+        float *q = qbuf;
+        int heap_q = 0;
+        if (n->out_dim > 64) {
+            q = (float *)malloc(sizeof(float) * (size_t)n->out_dim);
+            if (!q) return;
+            heap_q = 1;
+        }
+        for (int b = 0; b < batch; b++) {
+            sample_grad(n, n->h1, n->h2, n->dh1, n->dh2, n->grads,
+                        states + (size_t)b * n->in_dim, actions[b], targets[b],
+                        huber_delta, q);
+        }
+        if (heap_q) free(q);
+        adam_step(n, lr, scale);
+        return;
+    }
+
+    size_t np = (size_t)n->nparams;
+    for (int t = 0; t < nt; t++) memset(g_partial[t], 0, sizeof(float) * np);
+
+    TrainJob job = {n, states, actions, targets, huber_delta};
+    port_pool_parallel(g_pool, train_chunk, &job, batch);
+
+    memset(n->grads, 0, sizeof(float) * np);
+    for (int i = 0; i < n->nparams; i++) {
+        float s = 0.0f;
+        for (int t = 0; t < nt; t++) s += g_partial[t][i];
+        n->grads[i] = s;
+    }
+    adam_step(n, lr, scale);
 }
 
 static void cpu_get_params(void *impl, float *out) {
